@@ -1,7 +1,7 @@
 name: daily-wordle
 on:
   schedule:
-    - cron: "15 14 * * *"
+    - cron: "22 14 * * *"  # 22:22 Taiwan time
   workflow_dispatch:
 jobs:
   run:

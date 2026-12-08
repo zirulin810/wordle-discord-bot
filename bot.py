@@ -2,6 +2,7 @@ import os
 import io
 import sys
 import asyncio
+import functools
 import aiohttp
 import discord
 from dotenv import load_dotenv
@@ -19,6 +20,8 @@ WATCH_CHANNEL_IDS = [int(x) for x in os.environ["WATCH_CHANNEL_IDS"].split(",") 
 
 client_genai = genai.Client(api_key=GEMINI_API_KEY)
 SKIP_TAGS = ("preview", "exp", "latest", "tts", "audio", "live", "-image", "lite")
+SPOILER_FLAG = 1 << 3  # Discord attachment flag IS_SPOILER
+LOOKBACK = timedelta(hours=24)
 
 
 def _fetch_flash_models() -> list[str]:
@@ -32,7 +35,11 @@ def _fetch_flash_models() -> list[str]:
     print(f"[INFO] available Flash models: {models}")
     return models
 
-GEMINI_MODELS = _fetch_flash_models()
+
+@functools.cache
+def gemini_models() -> tuple[str, ...]:
+    """Fetched on first use so importing bot.py makes no network calls."""
+    return tuple(_fetch_flash_models())
 
 
 def build_prompt(date_str: str) -> str:
@@ -61,7 +68,8 @@ async def analyze_image(image_bytes: bytes, date_str: str) -> str:
     image = Image.open(io.BytesIO(image_bytes))
     part = genai.types.Part.from_bytes(data=image_bytes, mime_type=Image.MIME.get(image.format, "image/jpeg"))
     prompt = build_prompt(date_str)
-    for i, model in enumerate(GEMINI_MODELS):
+    models = gemini_models()
+    for i, model in enumerate(models):
         delay = 10
         while True:
             try:
@@ -81,56 +89,84 @@ async def analyze_image(image_bytes: bytes, date_str: str) -> str:
                     print(f"[ERROR] {model} client error ({e})")
                     raise
             except genai_errors.ServerError as e:
-                has_fallback = i < len(GEMINI_MODELS) - 1
+                has_fallback = i < len(models) - 1
                 print(f"[WARN] {model} server error ({e}), {'trying fallback model' if has_fallback else 'no more fallback models'}")
                 if not has_fallback:
                     raise
                 break
 
 
-def format_reply(filename: str, analysis: str) -> str:
+def is_spoiler(attachment: dict) -> bool:
+    """Discord marks spoilers with a SPOILER_ filename prefix or the IS_SPOILER flag."""
+    return attachment["filename"].startswith("SPOILER_") or bool(attachment.get("flags", 0) & SPOILER_FLAG)
+
+
+def format_reply(analysis: str, spoiler: bool) -> str:
     body = f"```\n{analysis}\n```"
-    return f"||{body}||" if filename.startswith("SPOILER_") else body
+    return f"||{body}||" if spoiler else body
 
 
-async def process_image(session: aiohttp.ClientSession, url: str, filename: str, date_str: str) -> str | None:
+def image_attachments(msg: dict) -> list[dict]:
+    return [a for a in msg.get("attachments", []) if (a.get("content_type") or "").startswith("image/")]
+
+
+def message_date_str(msg: dict) -> str:
+    return datetime.fromisoformat(msg["timestamp"]).astimezone(TW_TZ).strftime("%Y/%m/%d")
+
+
+def pick_pending(messages: list[dict], bot_id: str, now: datetime) -> list[dict]:
+    """From newest-first messages, return user image messages posted after this bot's
+    last message and within LOOKBACK, oldest first."""
+    pending = []
+    for msg in messages:
+        if msg.get("author", {}).get("id") == bot_id:
+            break
+        if datetime.fromisoformat(msg["timestamp"]) < now - LOOKBACK:
+            break
+        if not msg.get("author", {}).get("bot") and image_attachments(msg):
+            pending.append(msg)
+    return pending[::-1]
+
+
+async def process_image(session: aiohttp.ClientSession, url: str, filename: str, date_str: str, spoiler: bool) -> str | None:
     async with session.get(url) as resp:
         if resp.status != 200:
             print(f"[WARN] failed to download image: {filename} (HTTP {resp.status})")
             return None
         image_bytes = await resp.read()
     print(f"[INFO] analyzing image: {filename}")
-    return format_reply(filename, await analyze_image(image_bytes, date_str))
+    return format_reply(await analyze_image(image_bytes, date_str), spoiler)
 
 
 async def run_once():
     headers = {"Authorization": f"Bot {DISCORD_TOKEN}"}
-    now = datetime.now(TW_TZ)
-    date_str, today = now.strftime("%Y/%m/%d"), now.date()
+    now = datetime.now(timezone.utc)
     async with aiohttp.ClientSession(headers=headers) as session:
+        async with session.get("https://discord.com/api/v10/users/@me") as resp:
+            resp.raise_for_status()
+            bot_id = (await resp.json())["id"]
         for channel_id in WATCH_CHANNEL_IDS:
-            async with session.get(f"https://discord.com/api/v10/channels/{channel_id}/messages?limit=10") as resp:
+            async with session.get(f"https://discord.com/api/v10/channels/{channel_id}/messages?limit=100") as resp:
                 if resp.status != 200:
                     print(f"[WARN] failed to fetch channel {channel_id} messages: HTTP {resp.status}")
                     continue
                 messages = await resp.json()
 
-            for msg in messages:
-                if datetime.fromisoformat(msg["timestamp"]).astimezone(TW_TZ).date() != today:
+            pending = pick_pending(messages, bot_id, now)
+            print(f"[INFO] channel {channel_id}: {len(pending)} image message(s) to process")
+            for msg in pending:
+                att = image_attachments(msg)[0]
+                try:
+                    reply = await process_image(session, att["url"], att["filename"], message_date_str(msg), is_spoiler(att))
+                except Exception as e:
+                    print(f"[ERROR] failed to process message {msg['id']}: {e}")
                     continue
-                if msg.get("author", {}).get("bot"):
-                    continue
-                images = [a for a in msg.get("attachments", []) if a.get("content_type", "").startswith("image/")]
-                if not images:
-                    continue
-                reply = await process_image(session, images[0]["url"], images[0]["filename"], date_str)
                 if not reply:
                     continue
                 payload = {"content": reply, "message_reference": {"message_id": msg["id"]}}
                 async with session.post(f"https://discord.com/api/v10/channels/{channel_id}/messages", json=payload) as r:
                     ok = r.status == 200
                     print(f"[{'OK' if ok else 'ERROR'}] replied to message {msg['id']}" + ("" if ok else f" (HTTP {r.status})"))
-                break
 
 
 @client.event
@@ -151,7 +187,7 @@ async def on_message(message: discord.Message):
         async with aiohttp.ClientSession() as session:
             for att in images:
                 try:
-                    reply = await process_image(session, att.url, att.filename, date_str)
+                    reply = await process_image(session, att.url, att.filename, date_str, att.is_spoiler())
                     if reply:
                         await message.reply(reply)
                 except Exception as e:

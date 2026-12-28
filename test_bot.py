@@ -152,30 +152,61 @@ def _msg(mid, hours_ago, now, author="u1", is_bot=False, image=True):
     }
 
 
+def _bot_reply(mid, hours_ago, now, bot_id, replied_to=None, content="```\nX\n```"):
+    m = _msg(mid, hours_ago, now, author=bot_id, is_bot=True, image=False)
+    m["content"] = content
+    if replied_to is not None:
+        m["referenced_message"] = replied_to
+    return m
+
+
 def test_pick_pending():
     from datetime import datetime, timezone
     bot = _import_bot()
-    now = datetime(2026, 12, 8, 14, 22, tzinfo=timezone.utc)
     BOT = "999"
-    # Newest first, as the Discord API returns them.
+    # 2026-12-10 14:00 UTC = 2026-12-10 22:00 Taiwan time.
+    now = datetime(2026, 12, 10, 14, 0, tzinfo=timezone.utc)
+
+    # Newest first, as the Discord API returns them. Hours ago -> Taiwan date:
+    # 1h, 3h -> 12/10 (21:00, 19:00); 23h, 25h -> 12/09 (23:00, 21:00).
     msgs = [
-        _msg("m5", 1, now),
-        _msg("m4", 2, now, image=False),
-        _msg("m3", 3, now, author="other_bot", is_bot=True),
-        _msg("m2", 4, now),
-        _msg("r1", 5, now, author=BOT, is_bot=True),  # last reply by this bot: breakpoint
-        _msg("m1", 6, now),
+        _msg("d10_late", 1, now),
+        _msg("other_bot", 2, now, author="77", is_bot=True),
+        _msg("d10_early", 3, now),
+        _msg("d10_text", 4, now, image=False),
+        _msg("d09_late", 23, now),
+        _msg("d09_early", 25, now),
     ]
-    assert [m["id"] for m in bot.pick_pending(msgs, BOT, now)] == ["m2", "m5"]
+    picked = [m["id"] for m in bot.pick_pending(msgs, BOT, now)]
+    assert picked == ["d09_late", "d10_late"], picked
 
-    # No bot reply in range: stop at the 24-hour window.
-    msgs = [_msg("a", 1, now), _msg("b", 23, now), _msg("c", 25, now)]
-    assert [m["id"] for m in bot.pick_pending(msgs, BOT, now)] == ["b", "a"]
+    # A date the bot already answered (detected via referenced_message) is skipped.
+    answered = _bot_reply("r", 22, now, BOT, replied_to=_msg("d09_early", 25, now))
+    msgs2 = msgs[:4] + [answered] + msgs[4:]
+    assert [m["id"] for m in bot.pick_pending(msgs2, BOT, now)] == ["d10_late"]
 
-    # Bot already replied most recently: nothing to do.
-    msgs = [_msg("r", 1, now, author=BOT, is_bot=True), _msg("a", 2, now)]
-    assert bot.pick_pending(msgs, BOT, now) == []
-    print("[PASS] pick_pending (since last bot reply, within 24 hours)")
+    # Fallback: date found in the reply content (spoiler-wrapped).
+    answered = _bot_reply("r", 2, now, BOT, content="||```\n2026/12/10\nCRANE\n```||")
+    msgs3 = [msgs[0], answered] + msgs[1:]
+    assert [m["id"] for m in bot.pick_pending(msgs3, BOT, now)] == ["d09_late"]
+
+    # Messages older than LOOKBACK are ignored.
+    old = [_msg("old", 49, now)]
+    assert bot.pick_pending(old, BOT, now) == []
+    print("[PASS] pick_pending (one reply per Taiwan date, latest message, skip answered)")
+
+
+def test_rate_limit_action():
+    bot = _import_bot()
+    zero = "429 RESOURCE_EXHAUSTED. Quota exceeded for metric: x, limit: 0, model: m. {'retryDelay': '46992s'}"
+    daily = "429 RESOURCE_EXHAUSTED. limit: 20, model: m. Please retry in 13h3m12.29s. {'retryDelay': '46992s'}"
+    minute = "429 RESOURCE_EXHAUSTED. limit: 10, model: m. Please retry in 17.5s. {'retryDelay': '17s'}"
+    unknown = "429 RESOURCE_EXHAUSTED. too many requests"
+    assert bot.rate_limit_action(zero) == ("skip", 0)
+    assert bot.rate_limit_action(daily) == ("skip", 0)
+    assert bot.rate_limit_action(minute) == ("retry", 18)
+    assert bot.rate_limit_action(unknown) == ("retry", bot.DEFAULT_RETRY_DELAY)
+    print("[PASS] rate_limit_action (skip unusable models, retry short waits)")
 
 
 def test_message_date_str():
@@ -193,6 +224,7 @@ if __name__ == "__main__":
         test_dotenv_import,
         test_is_spoiler,
         test_pick_pending,
+        test_rate_limit_action,
         test_message_date_str,
         test_gemini_connectivity,
         test_fetch_flash_models_diagnostic,

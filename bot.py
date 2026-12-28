@@ -1,5 +1,7 @@
 import os
 import io
+import math
+import re
 import sys
 import asyncio
 import functools
@@ -21,7 +23,11 @@ WATCH_CHANNEL_IDS = [int(x) for x in os.environ["WATCH_CHANNEL_IDS"].split(",") 
 client_genai = genai.Client(api_key=GEMINI_API_KEY)
 SKIP_TAGS = ("preview", "exp", "latest", "tts", "audio", "live", "-image", "lite")
 SPOILER_FLAG = 1 << 3  # Discord attachment flag IS_SPOILER
-LOOKBACK = timedelta(hours=24)
+LOOKBACK = timedelta(hours=48)
+DEFAULT_RETRY_DELAY = 10   # seconds, when a 429 gives no retry hint
+MAX_RETRY_DELAY = 60       # longer waits mean the model is out of quota for now
+MAX_RETRIES = 3            # per model, for short 429 waits
+DATE_RE = re.compile(r"\d{4}/\d{2}/\d{2}")
 
 
 def _fetch_flash_models() -> list[str]:
@@ -64,14 +70,33 @@ def _is_rate_limit(e: Exception) -> bool:
     return "429" in msg or "RESOURCE_EXHAUSTED" in msg or "QUOTA" in msg
 
 
+def rate_limit_action(err: str) -> tuple[str, int]:
+    """Decide from a 429 error text whether to retry the same model or skip it.
+
+    "limit: 0" means the model is not available to this project's tier at all;
+    a long retryDelay means a daily quota is used up. Both: skip to the next model.
+    """
+    if re.search(r"limit: 0\b", err):
+        return ("skip", 0)
+    m = re.search(r"retryDelay'?:\s*'(\d+(?:\.\d+)?)s'", err) or re.search(r"retry in (\d+(?:\.\d+)?)s\b", err)
+    if not m:
+        return ("retry", DEFAULT_RETRY_DELAY)
+    delay = math.ceil(float(m.group(1))) + 1
+    return ("skip", 0) if delay > MAX_RETRY_DELAY else ("retry", delay)
+
+
+_unusable_models: set[str] = set()
+
+
 async def analyze_image(image_bytes: bytes, date_str: str) -> str:
     image = Image.open(io.BytesIO(image_bytes))
     part = genai.types.Part.from_bytes(data=image_bytes, mime_type=Image.MIME.get(image.format, "image/jpeg"))
     prompt = build_prompt(date_str)
-    models = gemini_models()
-    for i, model in enumerate(models):
-        delay = 10
-        while True:
+    last_error: Exception | None = None
+    for model in gemini_models():
+        if model in _unusable_models:
+            continue
+        for attempt in range(MAX_RETRIES + 1):
             try:
                 r = await asyncio.to_thread(
                     client_genai.models.generate_content,
@@ -81,19 +106,20 @@ async def analyze_image(image_bytes: bytes, date_str: str) -> str:
                 print(f"[INFO] model used: {model}")
                 return r.text.strip()
             except genai_errors.ClientError as e:
-                if _is_rate_limit(e):
-                    print(f"[WARN] {model} rate limited ({e}), retrying in {delay}s")
+                last_error = e
+                action, delay = rate_limit_action(str(e)) if _is_rate_limit(e) else ("skip", 0)
+                if action == "retry" and attempt < MAX_RETRIES:
+                    print(f"[WARN] {model} rate limited, retrying in {delay}s")
                     await asyncio.sleep(delay)
-                    delay = min(delay * 2, 300)
-                else:
-                    print(f"[ERROR] {model} client error ({e})")
-                    raise
-            except genai_errors.ServerError as e:
-                has_fallback = i < len(models) - 1
-                print(f"[WARN] {model} server error ({e}), {'trying fallback model' if has_fallback else 'no more fallback models'}")
-                if not has_fallback:
-                    raise
+                    continue
+                print(f"[WARN] {model} unusable for now, trying next model ({str(e)[:200]})")
+                _unusable_models.add(model)
                 break
+            except genai_errors.ServerError as e:
+                last_error = e
+                print(f"[WARN] {model} server error, trying next model ({str(e)[:200]})")
+                break
+    raise RuntimeError(f"no Gemini model could analyze the image (last error: {last_error})")
 
 
 def is_spoiler(attachment: dict) -> bool:
@@ -114,18 +140,33 @@ def message_date_str(msg: dict) -> str:
     return datetime.fromisoformat(msg["timestamp"]).astimezone(TW_TZ).strftime("%Y/%m/%d")
 
 
-def pick_pending(messages: list[dict], bot_id: str, now: datetime) -> list[dict]:
-    """From newest-first messages, return user image messages posted after this bot's
-    last message and within LOOKBACK, oldest first."""
-    pending = []
+def answered_dates(messages: list[dict], bot_id: str) -> set[str]:
+    """Taiwan dates this bot has already posted an answer for."""
+    dates = set()
     for msg in messages:
-        if msg.get("author", {}).get("id") == bot_id:
-            break
+        if msg.get("author", {}).get("id") != bot_id:
+            continue
+        ref = msg.get("referenced_message")
+        if ref and ref.get("timestamp"):
+            dates.add(message_date_str(ref))
+        m = DATE_RE.search(msg.get("content", ""))
+        if m:
+            dates.add(m.group(0))
+    return dates
+
+
+def pick_pending(messages: list[dict], bot_id: str, now: datetime) -> list[dict]:
+    """One message per Taiwan date: the latest user image message posted that day
+    within LOOKBACK, skipping dates the bot has already answered. Oldest date first."""
+    done = answered_dates(messages, bot_id)
+    latest: dict[str, dict] = {}
+    for msg in messages:  # newest first, so the first hit per date is the latest
         if datetime.fromisoformat(msg["timestamp"]) < now - LOOKBACK:
-            break
-        if not msg.get("author", {}).get("bot") and image_attachments(msg):
-            pending.append(msg)
-    return pending[::-1]
+            continue
+        if msg.get("author", {}).get("bot") or not image_attachments(msg):
+            continue
+        latest.setdefault(message_date_str(msg), msg)
+    return [latest[d] for d in sorted(latest) if d not in done]
 
 
 async def process_image(session: aiohttp.ClientSession, url: str, filename: str, date_str: str, spoiler: bool) -> str | None:
@@ -153,9 +194,10 @@ async def run_once():
                 messages = await resp.json()
 
             pending = pick_pending(messages, bot_id, now)
-            print(f"[INFO] channel {channel_id}: {len(pending)} image message(s) to process")
+            print(f"[INFO] channel {channel_id}: dates to answer: {[message_date_str(m) for m in pending]}")
             for msg in pending:
                 att = image_attachments(msg)[0]
+                print(f"[INFO] spoiler: {is_spoiler(att)}")
                 try:
                     reply = await process_image(session, att["url"], att["filename"], message_date_str(msg), is_spoiler(att))
                 except Exception as e:
